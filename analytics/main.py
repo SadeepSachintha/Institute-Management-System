@@ -90,8 +90,9 @@ def health_check():
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
                 db_status = "Connected"
-        except Exception as e:
-            db_status = f"Disconnected (Error: {str(e)})"
+        except Exception:
+            logger.exception("Database health check failed")
+            db_status = "Disconnected"
             
     return {
         "status": "online",
