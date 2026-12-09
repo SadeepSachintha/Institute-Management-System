@@ -21,20 +21,22 @@ The **Institute Management System (IMS)** is a modern, cloud-based platform desi
 * **PDF Report Card Generator:** Auto-calculates cumulative percentages, GPAs, and cohort rankings, exporting transcripts to printable PDF reports.
 
 ### 3. Financial & Fee Management (Stripe & Bank Slip Uploads)
-* **Automated Billing:** Dynamic tuition, library, and transportation fee invoicing.
-* **Stripe Checkout Integration:** Redirects payments securely to official Stripe Checkout sessions. A custom webhook handler (`/stripe/webhook`) listens to successful sessions to process tuition.
-* **Bank Slip Upload Portal (Free Alternative):** Students can upload deposit receipts/PDFs directly, placing invoices in `pending_verification` to avoid payment gateway fees.
-* **Admin Verification Overlay:** Admins review pending slips via a preview modal, approve/reject transactions, and dynamically register bank transfer payments.
-* **PDF Invoice & Receipt Exporter:** Generates verified billing invoices and payment receipts in a styled HSL print template.
-* **Revenue Dashboard:** Premium HSL-gradient interactive Area charts tracking collections, paid invoices, and outstanding balances.
+* **Automated Billing:** Dynamic tuition, library, and transportation fee invoicing with server-side fee calculation (client payloads cannot alter billed amounts).
+* **Hardened Stripe Checkout & Webhooks:** Redirects payments to Stripe Checkout sessions with server-computed remaining balances. The `/stripe/webhook` handler enforces fail-closed cryptographic signature validation (`Stripe\Webhook::constructEvent` + `STRIPE_WEBHOOK_SECRET`), supports `checkout.session.completed` and `payment_intent.succeeded`, and persists processed `event_id` / `payment_intent_id` keys in `stripe_webhook_events` to prevent replay double-crediting.
+* **Bank Slip Upload Portal (Free Alternative):** Students and linked parents can upload deposit receipts/PDFs to private storage (`local` disk), placing invoices in `pending_verification`. Files are served exclusively through authenticated, ownership-checked endpoints (`/api/finance/invoices/{id}/slip`).
+* **Admin Verification Overlay:** Administrators review pending slips via a preview modal, approve/reject transactions with row-level locking, and register verified bank transfer payments.
+* **PDF Invoice & Receipt Exporter:** Generates ownership-verified billing invoices and payment receipts in a styled print template.
+* **Revenue Dashboard:** Admin-only interactive Area charts tracking collections, paid invoices, and outstanding balances (students/parents see only their own scoped invoices).
+* **Environment-Gated Sandbox Payments:** Simulated sandbox card payments are restricted to `local`/`testing` environments unless `ALLOW_SANDBOX_PAYMENTS=true` is explicitly configured.
 
 ### 4. Faculty & HR Management
 * **Leave Requests:** Approval workflow for leaves with workloads mapping.
 * **Faculty Profiles:** Qualifications tracker, department assignments, and teaching hour capacities.
 
 ### 5. Single Sign-On (SSO) & Role-Based Access Control (RBAC)
-* **Keycloak OAuth2 SSO:** Integrated Socialite OpenID Connect login flows for unified dashboard access, with an automatic local mock login fallback for development.
-* **Spatie Permissions & Roles:** Protects backend endpoints and frontend layouts using Spatie's RBAC system (`admin`, `faculty`, `student`, `parent`).
+* **Hardened Keycloak OIDC SSO:** Integrated Socialite OpenID Connect flow requesting `openid profile email` scopes with single-use `state` and `nonce` validation, server-side JWT ID token verification via Keycloak JWKS (`RS*`/`ES*`/`PS256` signature, `iss`, `aud`/`azp`, `exp`, `nonce`, and `email_verified`), session regeneration, and explicit `KEYCLOAK_ALLOWED_REDIRECT_URIS` / `KEYCLOAK_ALLOWED_POST_LOGIN_REDIRECTS` allowlists. Local mock SSO (`/auth/sso/mock`) is disabled by default and requires both `local`/`testing` environment and `KEYCLOAK_ALLOW_MOCK=true`.
+* **Strict Route & Record-Level RBAC:** Protects all `/api/*` endpoints with `EnsureUserHasRole` (`role:admin`, `role:admin,faculty`, `role:admin,student,parent`, `role:admin,student`) plus controller-level ownership checks so students and parents can only view their own records, grades, report cards, attendance, invoices, and receipts, and cannot invoke grading or administrative mutations.
+* **Security Headers & Safe Exports:** Global `SecurityHeadersMiddleware` and Nginx headers enforce `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy`. Audit CSV exports neutralize spreadsheet formula injection, and telemetry logs strip query strings to prevent token/code leakage.
 
 ### 6. Caching & Performance
 * **Redis Cache-Aside:** wrapped timetables and grade transcript queries in a high-speed Redis caching layer, with automatic invalidation triggers on grade entries or scheduling updates.
@@ -72,20 +74,23 @@ Select one of the following deployment options:
 
 Ensure you have **Docker** and **Docker Compose** installed.
 
-1. **Build and start all containers** in detached mode:
+1. **Configure environment variables**:
+   Copy `.env.example` to `.env` and set a strong `DB_PASSWORD` (required by `docker-compose.yml`), plus optional `STRIPE_*`, `KEYCLOAK_*`, and `ANALYTICS_API_KEY` values.
+
+2. **Build and start all containers** in detached mode:
    ```bash
    docker-compose up -d --build
    ```
-   This will boot the database (`db`), Laravel server (`app`), reverse proxy (`web`), Redis cache (`redis`), queue worker (`queue`), and Python analytics engine (`analytics`).
+   This will boot the database (`db`), Laravel server (`app`), reverse proxy (`web`), Redis cache (`redis`), queue worker (`queue`), and Python analytics engine (`analytics`). Internal ports (`db`, `analytics`, `redis`) are bound to `127.0.0.1` for host-local safety.
 
-2. **Run migrations and seed the database** inside the running app container:
+3. **Run migrations and seed the database** inside the running app container:
    ```bash
    docker-compose exec app php artisan migrate:fresh --seed
    ```
 
-3. **Install and compile frontend assets** (if running locally for the first time):
+4. **Install and compile frontend assets** (if running locally for the first time):
    ```bash
-   npm install
+   npm ci
    npm run build
    ```
 
@@ -129,10 +134,7 @@ For development safety and to prevent conflicting with existing default database
    ```powershell
    d:\xampp\php\php.exe artisan migrate:fresh --seed
    ```
-2. Create the symbolic link for uploaded public storage documents and slips:
-   ```powershell
-   d:\xampp\php\php.exe artisan storage:link
-   ```
+2. Ensure private storage (`storage/app/private`) is writable for authenticated student verification documents and bank deposit slips (served via `/api/students/{id}/document` and `/api/finance/invoices/{id}/slip`).
 3. Install Javascript dependencies and build client SPA assets:
    ```powershell
    npm install
@@ -192,15 +194,19 @@ For development safety and to prevent conflicting with existing default database
 
 ---
 
-### 3. Core Automated Tests
-To run all automated backend integration and unit tests (validating CSV import, student enrollment, document verification, timetable overlaps, and PDF streams):
+### 3. Core & Security Automated Tests
+To run all automated backend integration, unit, and security tests (validating Stripe webhook signature/replay protection, Keycloak OIDC JWT/redirect hardening, RBAC/IDOR isolation, CSV grade import, student enrollment, document verification, timetable overlaps, and PDF streams):
 ```powershell
 d:\xampp\php\php.exe artisan test
 ```
-To filter by specific modules:
+To filter by specific suites:
 ```powershell
+d:\xampp\php\php.exe artisan test --filter=SecurityHardeningTest
 d:\xampp\php\php.exe artisan test --filter=ImsTest
+d:\xampp\php\php.exe artisan test --filter=BulkGradeImportTest
 ```
+
+For production security configuration and deployment checklists, see [SECURITY.md](SECURITY.md) and [production_handover_plan.md](production_handover_plan.md).
 
 ---
 

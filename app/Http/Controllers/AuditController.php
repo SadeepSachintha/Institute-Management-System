@@ -2,12 +2,24 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
 use App\Models\AuditLog;
-use Carbon\Carbon;
+use Illuminate\Http\Request;
 
 class AuditController extends Controller
 {
+    /**
+     * Neutralize spreadsheet formula injection in exported CSV cells.
+     */
+    protected function sanitizeCsvCell($value): string
+    {
+        $str = (string) ($value ?? '');
+        if ($str !== '' && preg_match('/^[=+\-@\t\r]/', $str)) {
+            return "'" . $str;
+        }
+
+        return $str;
+    }
+
     /**
      * Get recent system audit logs with active query filters.
      */
@@ -23,7 +35,7 @@ class AuditController extends Controller
             $search = $request->user_search;
             $query->whereHas('user', function ($q) use ($search) {
                 $q->where('name', 'like', '%' . $search . '%')
-                  ->orWhere('email', 'like', '%' . $search . '%');
+                    ->orWhere('email', 'like', '%' . $search . '%');
             });
         }
 
@@ -55,7 +67,7 @@ class AuditController extends Controller
             $search = $request->user_search;
             $query->whereHas('user', function ($q) use ($search) {
                 $q->where('name', 'like', '%' . $search . '%')
-                  ->orWhere('email', 'like', '%' . $search . '%');
+                    ->orWhere('email', 'like', '%' . $search . '%');
             });
         }
 
@@ -70,31 +82,32 @@ class AuditController extends Controller
         $logs = $query->orderBy('created_at', 'desc')->get();
 
         $headers = [
-            "Content-type"        => "text/csv",
-            "Content-Disposition" => "attachment; filename=audit_logs_" . date('Y-m-d') . ".csv",
-            "Pragma"              => "no-cache",
-            "Cache-Control"       => "must-revalidate, post-check=0, pre-check=0",
-            "Expires"             => "0"
+            'Content-type' => 'text/csv',
+            'Content-Disposition' => 'attachment; filename=audit_logs_' . date('Y-m-d') . '.csv',
+            'Pragma' => 'no-cache',
+            'Cache-Control' => 'must-revalidate, post-check=0, pre-check=0',
+            'Expires' => '0',
+            'X-Content-Type-Options' => 'nosniff',
         ];
 
         $columns = ['ID', 'Actor Name', 'Actor Email', 'Action', 'Target Entity', 'Target ID', 'Old Values', 'New Values', 'IP Address', 'Timestamp'];
 
-        $callback = function() use ($logs, $columns) {
+        $callback = function () use ($logs, $columns) {
             $file = fopen('php://output', 'w');
             fputcsv($file, $columns);
 
             foreach ($logs as $log) {
                 fputcsv($file, [
                     $log->id,
-                    $log->user ? $log->user->name : 'System / Automated',
-                    $log->user ? $log->user->email : 'system@ims.core',
-                    $log->action,
-                    $log->auditable_type,
+                    $this->sanitizeCsvCell($log->user ? $log->user->name : 'System / Automated'),
+                    $this->sanitizeCsvCell($log->user ? $log->user->email : 'system@ims.core'),
+                    $this->sanitizeCsvCell($log->action),
+                    $this->sanitizeCsvCell($log->auditable_type),
                     $log->auditable_id,
-                    json_encode($log->old_values),
-                    json_encode($log->new_values),
-                    $log->ip_address,
-                    $log->created_at ? $log->created_at->toDateTimeString() : ''
+                    $this->sanitizeCsvCell(json_encode($log->old_values)),
+                    $this->sanitizeCsvCell(json_encode($log->new_values)),
+                    $this->sanitizeCsvCell($log->ip_address),
+                    $this->sanitizeCsvCell($log->created_at ? $log->created_at->toDateTimeString() : ''),
                 ]);
             }
 

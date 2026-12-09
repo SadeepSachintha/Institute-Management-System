@@ -3,7 +3,7 @@ import { Head, Link, useForm } from '@inertiajs/react';
 import React, { useState } from 'react';
 import ApplicationLogo from '@/Components/ApplicationLogo';
 
-export default function Login({ status, canResetPassword }) {
+export default function Login({ status, canResetPassword, isDemoMode = false }) {
     const { data, setData, post, processing, errors, reset } = useForm({
         email: '',
         password: '',
@@ -28,11 +28,11 @@ export default function Login({ status, canResetPassword }) {
     ];
 
     const fillCredentials = (role, email) => {
+        if (!isDemoMode) return;
         setActiveCredentialRole(role);
         setData(prev => ({
             ...prev,
             email: email,
-            password: 'password'
         }));
         setTimeout(() => setActiveCredentialRole(null), 600);
     };
@@ -144,38 +144,40 @@ export default function Login({ status, canResetPassword }) {
                     🔑 Sign In with Keycloak SSO
                 </a>
 
-                {/* Interactive Demo Credentials Selector Panel */}
-                <div className="mt-8 pt-6 border-t border-slate-800/80">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest block mb-4 text-center">
-                        Authorized Demo Credentials
-                    </span>
-                    <div className="grid grid-cols-2 gap-2.5">
-                        {quickLogins.map(ql => (
-                            <button
-                                key={ql.role}
-                                type="button"
-                                onClick={() => fillCredentials(ql.role, ql.email)}
-                                className={`text-left p-3 rounded-xl border bg-slate-950/40 hover:bg-slate-950 transition-all duration-300 relative overflow-hidden ${
-                                    activeCredentialRole === ql.role ? 'border-indigo-500 shadow-indigo-500/10 shadow-lg scale-98' : 'border-slate-800/80 hover:border-slate-700'
-                                }`}
-                            >
-                                {activeCredentialRole === ql.role && (
-                                    <div className="absolute inset-0 bg-indigo-500/5 animate-pulse" />
-                                )}
-                                <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-indigo-400" />
-                                    {ql.role}
-                                </div>
-                                <div className="text-3xs text-slate-500 font-mono mt-1 overflow-hidden text-ellipsis whitespace-nowrap">
-                                    {ql.email}
-                                </div>
-                                <div className="text-4xs text-indigo-300 uppercase tracking-widest mt-0.5">
-                                    {ql.desc}
-                                </div>
-                            </button>
-                        ))}
+                {/* Interactive Demo Credentials Selector Panel (local dev only) */}
+                {isDemoMode && (
+                    <div className="mt-8 pt-6 border-t border-slate-800/80">
+                        <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest block mb-4 text-center">
+                            Authorized Demo Emails
+                        </span>
+                        <div className="grid grid-cols-2 gap-2.5">
+                            {quickLogins.map(ql => (
+                                <button
+                                    key={ql.role}
+                                    type="button"
+                                    onClick={() => fillCredentials(ql.role, ql.email)}
+                                    className={`text-left p-3 rounded-xl border bg-slate-950/40 hover:bg-slate-950 transition-all duration-300 relative overflow-hidden ${
+                                        activeCredentialRole === ql.role ? 'border-indigo-500 shadow-indigo-500/10 shadow-lg scale-98' : 'border-slate-800/80 hover:border-slate-700'
+                                    }`}
+                                >
+                                    {activeCredentialRole === ql.role && (
+                                        <div className="absolute inset-0 bg-indigo-500/5 animate-pulse" />
+                                    )}
+                                    <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                                        <span className="h-1.5 w-1.5 rounded-full bg-indigo-400" />
+                                        {ql.role}
+                                    </div>
+                                    <div className="text-3xs text-slate-500 font-mono mt-1 overflow-hidden text-ellipsis whitespace-nowrap">
+                                        {ql.email}
+                                    </div>
+                                    <div className="text-4xs text-indigo-300 uppercase tracking-widest mt-0.5">
+                                        {ql.desc}
+                                    </div>
+                                </button>
+                            ))}
+                        </div>
                     </div>
-                </div>
+                )}
 
             </div>
         </div>

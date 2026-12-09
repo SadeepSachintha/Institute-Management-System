@@ -2,32 +2,59 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
-use App\Models\Student;
+use Illuminate\Support\Facades\Log;
 
 class AnalyticsController extends Controller
 {
+    protected function analyticsClient()
+    {
+        $baseUrl = rtrim((string) config('services.analytics.base_url', 'http://127.0.0.1:8080'), '/');
+        $apiKey = config('services.analytics.api_key');
+
+        $headers = [];
+        if (is_string($apiKey) && $apiKey !== '') {
+            $headers['X-Internal-API-Key'] = $apiKey;
+        }
+
+        return [$baseUrl, $headers];
+    }
+
     /**
      * Fetch predictive risk assessment for a specific student.
      */
     public function getStudentRisk($studentId)
     {
+        if (!ctype_digit((string) $studentId) || (int) $studentId <= 0) {
+            return response()->json([
+                'error' => true,
+                'message' => 'Invalid student identifier.',
+            ], 400);
+        }
+
+        [$baseUrl, $headers] = $this->analyticsClient();
+
         try {
-            $response = Http::timeout(5)->get("http://127.0.0.1:8080/predict-risk/{$studentId}");
-            
+            $response = Http::withHeaders($headers)
+                ->timeout(5)
+                ->get("{$baseUrl}/predict-risk/" . (int) $studentId);
+
             if ($response->successful()) {
                 return response()->json($response->json());
             }
-            
+
+            Log::warning('Analytics predict-risk returned non-2xx status', ['status' => $response->status()]);
+
             return response()->json([
                 'error' => true,
-                'message' => 'FastAPI service returned an error status: ' . $response->status()
+                'message' => 'Analytics service returned an error response.',
             ], 500);
         } catch (\Exception $e) {
+            Log::error('Analytics predict-risk connection error: ' . $e->getMessage());
+
             return response()->json([
                 'error' => true,
-                'message' => 'Unable to connect to FastAPI microservice on port 8080. ' . $e->getMessage()
+                'message' => 'Unable to connect to predictive analytics microservice.',
             ], 500);
         }
     }
@@ -37,21 +64,29 @@ class AnalyticsController extends Controller
      */
     public function getEnrollmentForecast()
     {
+        [$baseUrl, $headers] = $this->analyticsClient();
+
         try {
-            $response = Http::timeout(5)->get("http://127.0.0.1:8080/forecast-enrollment");
-            
+            $response = Http::withHeaders($headers)
+                ->timeout(5)
+                ->get("{$baseUrl}/forecast-enrollment");
+
             if ($response->successful()) {
                 return response()->json($response->json());
             }
-            
+
+            Log::warning('Analytics forecast-enrollment returned non-2xx status', ['status' => $response->status()]);
+
             return response()->json([
                 'error' => true,
-                'message' => 'FastAPI service returned an error status'
+                'message' => 'Analytics service returned an error response.',
             ], 500);
         } catch (\Exception $e) {
+            Log::error('Analytics forecast-enrollment connection error: ' . $e->getMessage());
+
             return response()->json([
                 'error' => true,
-                'message' => 'Unable to connect to FastAPI microservice on port 8080.'
+                'message' => 'Unable to connect to predictive analytics microservice.',
             ], 500);
         }
     }
@@ -61,21 +96,29 @@ class AnalyticsController extends Controller
      */
     public function retrainModel()
     {
+        [$baseUrl, $headers] = $this->analyticsClient();
+
         try {
-            $response = Http::timeout(30)->post("http://127.0.0.1:8080/train");
-            
+            $response = Http::withHeaders($headers)
+                ->timeout(30)
+                ->post("{$baseUrl}/train");
+
             if ($response->successful()) {
                 return response()->json($response->json());
             }
-            
+
+            Log::warning('Analytics train returned non-2xx status', ['status' => $response->status()]);
+
             return response()->json([
                 'error' => true,
-                'message' => 'FastAPI service returned an error status: ' . $response->status()
+                'message' => 'Analytics service returned an error response.',
             ], 500);
         } catch (\Exception $e) {
+            Log::error('Analytics train connection error: ' . $e->getMessage());
+
             return response()->json([
                 'error' => true,
-                'message' => 'Unable to connect to FastAPI microservice on port 8080. ' . $e->getMessage()
+                'message' => 'Unable to connect to predictive analytics microservice.',
             ], 500);
         }
     }

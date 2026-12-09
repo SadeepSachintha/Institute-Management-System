@@ -2,20 +2,46 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
-use App\Models\Timetable;
+use App\Models\Attendance;
+use App\Models\AuditLog;
 use App\Models\Batch;
 use App\Models\Course;
-use App\Models\Attendance;
+use App\Models\Faculty;
 use App\Models\Grade;
 use App\Models\Student;
-use Illuminate\Support\Facades\Log;
-use App\Notifications\AbsenceNotification;
-use App\Models\AuditLog;
+use App\Models\StudentParent;
+use App\Models\Timetable;
+use App\Models\User;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class AcademicController extends Controller
 {
+    /**
+     * Resolve accessible student IDs for the authenticated user (null = unrestricted).
+     */
+    protected function getAccessibleStudentIds(User $user): ?array
+    {
+        if (in_array($user->role, ['admin', 'faculty'], true)) {
+            return null;
+        }
+
+        if ($user->role === 'student') {
+            $id = Student::where('user_id', $user->id)->value('id');
+
+            return $id ? [$id] : [];
+        }
+
+        if ($user->role === 'parent') {
+            return StudentParent::where('user_id', $user->id)->pluck('student_id')->all();
+        }
+
+        return [];
+    }
+
     /**
      * Get batches and courses lists.
      */
@@ -23,29 +49,69 @@ class AcademicController extends Controller
     {
         $courses = Course::with('batches')->get();
         $batches = Batch::with('course')->get();
+
         return response()->json([
             'courses' => $courses,
-            'batches' => $batches
+            'batches' => $batches,
         ]);
     }
 
     /**
-     * Fetch timetable list.
+     * Fetch timetable list scoped to user role.
      */
     public function getTimetable()
     {
-        $timetable = \Illuminate\Support\Facades\Cache::remember('timetable_all', 3600, function () {
-            return Timetable::with(['batch.course', 'faculty.user'])->get();
-        });
-        return response()->json($timetable);
+        $user = auth()->user();
+
+        if ($user->role === 'admin') {
+            $timetable = Cache::remember('timetable_all', 3600, function () {
+                return Timetable::with(['batch.course', 'faculty.user'])->get();
+            });
+
+            return response()->json($timetable);
+        }
+
+        if ($user->role === 'faculty') {
+            $facultyId = Faculty::where('user_id', $user->id)->value('id');
+            if (!$facultyId) {
+                return response()->json([]);
+            }
+
+            return response()->json(
+                Timetable::with(['batch.course', 'faculty.user'])
+                    ->where('faculty_id', $facultyId)
+                    ->get()
+            );
+        }
+
+        $studentIds = $this->getAccessibleStudentIds($user) ?? [];
+        if (empty($studentIds)) {
+            return response()->json([]);
+        }
+
+        $batchIds = DB::table('batch_student')
+            ->whereIn('student_id', $studentIds)
+            ->pluck('batch_id')
+            ->unique()
+            ->all();
+
+        if (empty($batchIds)) {
+            return response()->json([]);
+        }
+
+        return response()->json(
+            Timetable::with(['batch.course', 'faculty.user'])
+                ->whereIn('batch_id', $batchIds)
+                ->get()
+        );
     }
 
     /**
-     * Schedule a new slot with conflict resolution validation.
+     * Schedule a new slot with conflict resolution validation (Admin only).
      */
     public function storeTimetable(Request $request)
     {
-        $request->validate([
+        $validated = $request->validate([
             'batch_id' => 'required|exists:batches,id',
             'faculty_id' => 'required|exists:faculty,id',
             'subject_name' => 'required|string|max:255',
@@ -55,27 +121,25 @@ class AcademicController extends Controller
             'room_number' => 'required|string|max:50',
         ]);
 
-        $day = $request->day_of_week;
-        $facultyId = $request->faculty_id;
-        $room = $request->room_number;
-        $startTime = $request->start_time;
-        $endTime = $request->end_time;
+        $day = $validated['day_of_week'];
+        $facultyId = $validated['faculty_id'];
+        $room = $validated['room_number'];
+        $startTime = $validated['start_time'];
+        $endTime = $validated['end_time'];
 
         // Conflict check 1: Same faculty, same day, overlapping time slot
         $facultyConflict = Timetable::where('day_of_week', $day)
             ->where('faculty_id', $facultyId)
             ->where(function ($query) use ($startTime, $endTime) {
-                $query->where(function ($q) use ($startTime, $endTime) {
-                    $q->where('start_time', '<', $endTime)
-                      ->where('end_time', '>', $startTime);
-                });
+                $query->where('start_time', '<', $endTime)
+                    ->where('end_time', '>', $startTime);
             })
             ->first();
 
         if ($facultyConflict) {
             return response()->json([
                 'error' => true,
-                'message' => "Scheduling conflict: Faculty already assigned to '{$facultyConflict->subject_name}' in room {$facultyConflict->room_number} during this time ({$facultyConflict->start_time} - {$facultyConflict->end_time})."
+                'message' => "Scheduling conflict: Faculty already assigned to '{$facultyConflict->subject_name}' in room {$facultyConflict->room_number} during this time ({$facultyConflict->start_time} - {$facultyConflict->end_time}).",
             ], 422);
         }
 
@@ -83,67 +147,87 @@ class AcademicController extends Controller
         $roomConflict = Timetable::where('day_of_week', $day)
             ->where('room_number', $room)
             ->where(function ($query) use ($startTime, $endTime) {
-                $query->where(function ($q) use ($startTime, $endTime) {
-                    $q->where('start_time', '<', $endTime)
-                      ->where('end_time', '>', $startTime);
-                });
+                $query->where('start_time', '<', $endTime)
+                    ->where('end_time', '>', $startTime);
             })
             ->first();
 
         if ($roomConflict) {
             return response()->json([
                 'error' => true,
-                'message' => "Scheduling conflict: Room {$room} is already booked for class '{$roomConflict->subject_name}' during this time ({$roomConflict->start_time} - {$roomConflict->end_time})."
+                'message' => "Scheduling conflict: Room {$room} is already booked for class '{$roomConflict->subject_name}' during this time ({$roomConflict->start_time} - {$roomConflict->end_time}).",
             ], 422);
         }
 
         // Conflict check 3: Same student batch, same day, overlapping time slot
-        $batchId = $request->batch_id;
+        $batchId = $validated['batch_id'];
         $batchConflict = Timetable::where('day_of_week', $day)
             ->where('batch_id', $batchId)
             ->where(function ($query) use ($startTime, $endTime) {
-                $query->where(function ($q) use ($startTime, $endTime) {
-                    $q->where('start_time', '<', $endTime)
-                      ->where('end_time', '>', $startTime);
-                });
+                $query->where('start_time', '<', $endTime)
+                    ->where('end_time', '>', $startTime);
             })
             ->first();
 
         if ($batchConflict) {
             return response()->json([
                 'error' => true,
-                'message' => "Scheduling conflict: Batch cohort is already scheduled for '{$batchConflict->subject_name}' in room {$batchConflict->room_number} during this time ({$batchConflict->start_time} - {$batchConflict->end_time})."
+                'message' => "Scheduling conflict: Batch cohort is already scheduled for '{$batchConflict->subject_name}' in room {$batchConflict->room_number} during this time ({$batchConflict->start_time} - {$batchConflict->end_time}).",
             ], 422);
         }
 
-        $slot = Timetable::create($request->all());
+        $slot = Timetable::create($validated);
 
-        // Invalidate cached timetable
-        \Illuminate\Support\Facades\Cache::forget('timetable_all');
+        Cache::forget('timetable_all');
 
         return response()->json([
             'success' => true,
             'message' => 'Class scheduled successfully.',
-            'timetable' => $slot->load(['batch.course', 'faculty.user'])
+            'timetable' => $slot->load(['batch.course', 'faculty.user']),
         ]);
     }
 
     /**
-     * Fetch attendance records.
+     * Fetch attendance records scoped to the caller's role and ownership.
      */
     public function getAttendance(Request $request)
     {
         $request->validate([
-            'date' => 'nullable|date'
+            'date' => 'nullable|date',
         ]);
 
         $date = $request->date ?? date('Y-m-d');
-        $attendance = Attendance::with(['student.user', 'timetable'])->where('date', $date)->get();
-        return response()->json($attendance);
+        $user = auth()->user();
+
+        $query = Attendance::with(['student.user', 'timetable'])->where('date', $date);
+
+        if ($user->role === 'admin') {
+            return response()->json($query->get());
+        }
+
+        if ($user->role === 'faculty') {
+            $facultyId = Faculty::where('user_id', $user->id)->value('id');
+            if (!$facultyId) {
+                return response()->json([]);
+            }
+
+            $query->whereHas('timetable', function ($q) use ($facultyId) {
+                $q->where('faculty_id', $facultyId);
+            });
+
+            return response()->json($query->get());
+        }
+
+        $studentIds = $this->getAccessibleStudentIds($user) ?? [];
+        if (empty($studentIds)) {
+            return response()->json([]);
+        }
+
+        return response()->json($query->whereIn('student_id', $studentIds)->get());
     }
 
     /**
-     * Submit class attendance and trigger parent absence alerts.
+     * Submit class attendance and trigger parent absence alerts (Admin / Assigned Faculty).
      */
     public function submitAttendance(Request $request)
     {
@@ -155,19 +239,22 @@ class AcademicController extends Controller
             'attendance_data.*.status' => 'required|in:present,absent,late',
         ]);
 
+        $user = auth()->user();
         $date = $request->date;
         $timetableId = $request->timetable_id;
-        $results = [];
+        $timetableSlot = Timetable::with('faculty')->findOrFail($timetableId);
 
-        // Fetch timetable subject
-        $timetableSlot = Timetable::find($timetableId);
-        $subjectName = $timetableSlot ? $timetableSlot->subject_name : 'Class Slot';
+        if ($user->role === 'faculty') {
+            if (!$timetableSlot->faculty || (int) $timetableSlot->faculty->user_id !== (int) $user->id) {
+                abort(403, 'Forbidden: You may only submit attendance for your assigned classes.');
+            }
+        }
+
+        $results = [];
 
         foreach ($request->attendance_data as $log) {
             $studentId = $log['student_id'];
             $status = $log['status'];
-
-            // Parent alert flag
             $parentAlert = ($status === 'absent');
 
             $attendance = Attendance::updateOrCreate(
@@ -175,7 +262,6 @@ class AcademicController extends Controller
                 ['status' => $status, 'parent_alert_sent' => $parentAlert]
             );
 
-            // Asynchronously dispatch parent absence alert via Redis queue
             if ($parentAlert) {
                 \App\Jobs\SendAbsenceAlert::dispatch($attendance);
             }
@@ -186,33 +272,80 @@ class AcademicController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Attendance logged successfully.',
-            'data' => $results
+            'data' => $results,
         ]);
     }
 
     /**
-     * Fetch student grades.
+     * Fetch student grades with strict ownership enforcement for students and parents.
      */
     public function getGrades($studentId = null)
     {
+        $user = auth()->user();
+
+        if ($user->role === 'student') {
+            $ownStudent = Student::where('user_id', $user->id)->first();
+
+            if ($studentId !== null && (!$ownStudent || (int) $studentId !== (int) $ownStudent->id)) {
+                abort(403, 'Forbidden: You may only view your own grades.');
+            }
+
+            if (!$ownStudent) {
+                return response()->json([]);
+            }
+
+            $grades = Cache::remember("grades_student_{$ownStudent->id}", 3600, function () use ($ownStudent) {
+                return Grade::where('student_id', $ownStudent->id)->get();
+            });
+
+            return response()->json($grades);
+        }
+
+        if ($user->role === 'parent') {
+            $allowedIds = StudentParent::where('user_id', $user->id)->pluck('student_id');
+
+            if ($studentId !== null) {
+                if (!$allowedIds->contains((int) $studentId)) {
+                    abort(403, 'Forbidden: You may only view your linked child\'s grades.');
+                }
+
+                $grades = Cache::remember("grades_student_{$studentId}", 3600, function () use ($studentId) {
+                    return Grade::where('student_id', $studentId)->get();
+                });
+
+                return response()->json($grades);
+            }
+
+            return response()->json(
+                $allowedIds->isEmpty()
+                    ? []
+                    : Grade::with('student.user')->whereIn('student_id', $allowedIds)->get()
+            );
+        }
+
+        if (!in_array($user->role, ['admin', 'faculty'], true)) {
+            abort(403, 'Forbidden: Insufficient permissions.');
+        }
+
         if ($studentId) {
-            $grades = \Illuminate\Support\Facades\Cache::remember("grades_student_{$studentId}", 3600, function () use ($studentId) {
+            $grades = Cache::remember("grades_student_{$studentId}", 3600, function () use ($studentId) {
                 return Grade::where('student_id', $studentId)->get();
             });
         } else {
-            $grades = \Illuminate\Support\Facades\Cache::remember('grades_all', 3600, function () {
+            $grades = Cache::remember('grades_all', 3600, function () {
                 return Grade::with('student.user')->get();
             });
         }
+
         return response()->json($grades);
     }
 
     /**
-     * Add grade assessment to gradebook.
+     * Add grade assessment to gradebook (Admin / Faculty).
      */
     public function storeGrade(Request $request)
     {
-        $request->validate([
+        $validated = $request->validate([
             'student_id' => 'required|exists:students,id',
             'subject_name' => 'required|string|max:255',
             'assessment_name' => 'required|string|max:255',
@@ -221,11 +354,10 @@ class AcademicController extends Controller
             'weight' => 'required|numeric|min:0.01|max:1.00',
         ]);
 
-        $grade = Grade::create($request->all());
+        $grade = Grade::create($validated);
 
-        // Invalidate grades cache
-        \Illuminate\Support\Facades\Cache::forget("grades_student_{$grade->student_id}");
-        \Illuminate\Support\Facades\Cache::forget('grades_all');
+        Cache::forget("grades_student_{$grade->student_id}");
+        Cache::forget('grades_all');
 
         try {
             AuditLog::create([
@@ -238,35 +370,61 @@ class AcademicController extends Controller
                 'ip_address' => $request->ip(),
             ]);
         } catch (\Exception $e) {
-            Log::error("Failed to log grade entry audit log: " . $e->getMessage());
+            Log::error('Failed to log grade entry audit log: ' . $e->getMessage());
         }
 
         return response()->json([
             'success' => true,
             'message' => 'Grade entered in gradebook successfully.',
-            'grade' => $grade
+            'grade' => $grade,
         ]);
     }
 
     /**
-     * Generate and download a PDF report card for a student.
+     * Generate and download a PDF report card for a student (owner, linked parent, faculty, or admin).
      */
     public function downloadReportCard(Request $request, $studentId)
     {
         $student = Student::with(['user', 'batches.course'])->findOrFail($studentId);
-        
+        $user = auth()->user();
+
+        if ($user->role === 'student' && (int) $student->user_id !== (int) $user->id) {
+            abort(403, 'Forbidden: You may only download your own report card.');
+        }
+
+        if ($user->role === 'parent') {
+            $isLinkedChild = StudentParent::where('user_id', $user->id)
+                ->where('student_id', $student->id)
+                ->exists();
+
+            if (!$isLinkedChild) {
+                abort(403, 'Forbidden: You may only download your linked child\'s report card.');
+            }
+        } elseif (!in_array($user->role, ['admin', 'faculty', 'student'], true)) {
+            abort(403, 'Forbidden: Insufficient permissions.');
+        }
+
         $grades = Grade::where('student_id', $studentId)->get();
-        
+
         $thresholdAPlus = floatval(\App\Models\Setting::get('grade_threshold_a_plus', 90));
         $thresholdA = floatval(\App\Models\Setting::get('grade_threshold_a', 80));
         $thresholdB = floatval(\App\Models\Setting::get('grade_threshold_b', 70));
         $thresholdC = floatval(\App\Models\Setting::get('grade_threshold_c', 60));
 
         $getLetterGrade = function ($percentage) use ($thresholdAPlus, $thresholdA, $thresholdB, $thresholdC) {
-            if ($percentage >= $thresholdAPlus) return 'A+';
-            if ($percentage >= $thresholdA) return 'A';
-            if ($percentage >= $thresholdB) return 'B';
-            if ($percentage >= $thresholdC) return 'C';
+            if ($percentage >= $thresholdAPlus) {
+                return 'A+';
+            }
+            if ($percentage >= $thresholdA) {
+                return 'A';
+            }
+            if ($percentage >= $thresholdB) {
+                return 'B';
+            }
+            if ($percentage >= $thresholdC) {
+                return 'C';
+            }
+
             return 'F';
         };
 
@@ -307,7 +465,7 @@ class AcademicController extends Controller
         }
 
         $overallAverage = $totalWeight > 0 ? round($totalWeightedScore / $totalWeight, 1) : 0;
-        
+
         $cumulativeGPA = 0;
         $totalGPAs = 0;
         foreach ($subjectGrades as $sg) {
@@ -323,23 +481,23 @@ class AcademicController extends Controller
             $studentGrades = Grade::where('student_id', $s->id)->get();
             $sCumulative = 0;
             $sWeight = 0;
-            
+
             foreach ($studentGrades as $g) {
                 $percent = ($g->marks_obtained / $g->max_marks) * 100;
                 $letter = $getLetterGrade($percent);
                 $gp = $getGradePoint($letter);
                 $weight = floatval($g->weight);
-                
+
                 $sCumulative += $gp * $weight;
                 $sWeight += $weight;
             }
-            
+
             $sGPA = $sWeight > 0 ? $sCumulative / $sWeight : 0.0;
             $rankings[$s->id] = $sGPA;
         }
 
         arsort($rankings);
-        
+
         $rankPosition = 1;
         foreach ($rankings as $sid => $gpa) {
             if (intval($sid) === intval($studentId)) {
@@ -359,12 +517,12 @@ class AcademicController extends Controller
                 'new_values' => [
                     'student_name' => $student->user->name,
                     'class_rank' => "{$rankPosition} of {$totalCohort}",
-                    'gpa' => number_format($finalGPA, 2)
+                    'gpa' => number_format($finalGPA, 2),
                 ],
                 'ip_address' => $request->ip(),
             ]);
         } catch (\Exception $e) {
-            Log::error("Failed to log report card download audit: " . $e->getMessage());
+            Log::error('Failed to log report card download audit: ' . $e->getMessage());
         }
 
         $data = [
@@ -377,17 +535,17 @@ class AcademicController extends Controller
         ];
 
         $pdf = Pdf::loadView('pdf.report_card', $data);
-        
+
         return $pdf->stream("Report_Card_{$student->student_id}.pdf");
     }
 
     /**
-     * Bulk import grades from CSV.
+     * Bulk import grades from CSV (Admin / Faculty).
      */
     public function bulkImportGrades(Request $request)
     {
         $request->validate([
-            'file' => 'required|file|mimes:csv,txt'
+            'file' => 'required|file|mimes:csv,txt',
         ]);
 
         $file = $request->file('file');
@@ -397,14 +555,13 @@ class AcademicController extends Controller
             return response()->json(['success' => false, 'message' => 'Unable to open file.'], 400);
         }
 
-        // Parse header row
         $headers = fgetcsv($handle);
         if (!$headers) {
             fclose($handle);
+
             return response()->json(['success' => false, 'message' => 'Empty CSV file.'], 400);
         }
 
-        // Clean/normalize headers to find indexes
         $headerMapping = [];
         foreach ($headers as $index => $header) {
             $cleaned = strtolower(trim(str_replace(['_', ' '], '', $header)));
@@ -419,43 +576,41 @@ class AcademicController extends Controller
         $weightIndex = null;
 
         foreach ($headerMapping as $cleaned => $index) {
-            if (in_array($cleaned, ['studentid', 'student', 'stu', 'id'])) {
+            if (in_array($cleaned, ['studentid', 'student', 'stu', 'id'], true)) {
                 $studentIdIndex = $index;
-            } elseif (in_array($cleaned, ['subjectname', 'subject', 'course'])) {
+            } elseif (in_array($cleaned, ['subjectname', 'subject', 'course'], true)) {
                 $subjectIndex = $index;
-            } elseif (in_array($cleaned, ['assessmentname', 'assessment', 'label', 'exam', 'test'])) {
+            } elseif (in_array($cleaned, ['assessmentname', 'assessment', 'label', 'exam', 'test'], true)) {
                 $assessmentIndex = $index;
-            } elseif (in_array($cleaned, ['marksobtained', 'marks', 'score', 'obtained'])) {
+            } elseif (in_array($cleaned, ['marksobtained', 'marks', 'score', 'obtained'], true)) {
                 $marksIndex = $index;
-            } elseif (in_array($cleaned, ['maxmarks', 'maximummarks', 'max', 'total'])) {
+            } elseif (in_array($cleaned, ['maxmarks', 'maximummarks', 'max', 'total'], true)) {
                 $maxMarksIndex = $index;
-            } elseif (in_array($cleaned, ['weight', 'ratio', 'percentage', 'weightratio'])) {
+            } elseif (in_array($cleaned, ['weight', 'ratio', 'percentage', 'weightratio'], true)) {
                 $weightIndex = $index;
             }
         }
 
-        // If any required column index is missing, report error
         if ($studentIdIndex === null || $subjectIndex === null || $assessmentIndex === null || $marksIndex === null || $maxMarksIndex === null || $weightIndex === null) {
             fclose($handle);
+
             return response()->json([
                 'success' => false,
-                'message' => 'Invalid CSV headers. The CSV must contain columns for: Student ID, Subject Name, Assessment Name, Marks Obtained, Max Marks, and Weight.'
+                'message' => 'Invalid CSV headers. The CSV must contain columns for: Student ID, Subject Name, Assessment Name, Marks Obtained, Max Marks, and Weight.',
             ], 422);
         }
 
-        $rowNum = 1; // Header is row 1
+        $rowNum = 1;
         $validationErrors = [];
         $rowsToInsert = [];
 
         while (($row = fgetcsv($handle)) !== false) {
             $rowNum++;
 
-            // Skip empty rows
             if (count($row) === 1 && empty($row[0])) {
                 continue;
             }
 
-            // Read cell values
             $rawStudentId = isset($row[$studentIdIndex]) ? trim($row[$studentIdIndex]) : '';
             $rawSubject = isset($row[$subjectIndex]) ? trim($row[$subjectIndex]) : '';
             $rawAssessment = isset($row[$assessmentIndex]) ? trim($row[$assessmentIndex]) : '';
@@ -463,12 +618,11 @@ class AcademicController extends Controller
             $rawMaxMarks = isset($row[$maxMarksIndex]) ? trim($row[$maxMarksIndex]) : '';
             $rawWeight = isset($row[$weightIndex]) ? trim($row[$weightIndex]) : '';
 
-            // Validate Student
             if (empty($rawStudentId)) {
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => 'Student ID is required.'
+                    'error' => 'Student ID is required.',
                 ];
                 continue;
             }
@@ -481,58 +635,53 @@ class AcademicController extends Controller
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => "Student '{$rawStudentId}' not found in database."
+                    'error' => "Student '{$rawStudentId}' not found in database.",
                 ];
                 continue;
             }
 
-            // Verify status is enrolled
             if ($student->status !== 'enrolled') {
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => "Student '{$rawStudentId}' is not currently enrolled (Status: " . ucfirst($student->status) . ")."
+                    'error' => "Student '{$rawStudentId}' is not currently enrolled (Status: " . ucfirst($student->status) . ').',
                 ];
                 continue;
             }
 
-            // Validate Subject
             if (empty($rawSubject)) {
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => 'Subject name is required.'
+                    'error' => 'Subject name is required.',
                 ];
                 continue;
             }
 
-            // Validate Assessment
             if (empty($rawAssessment)) {
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => 'Assessment name is required.'
+                    'error' => 'Assessment name is required.',
                 ];
                 continue;
             }
 
-            // Validate Marks
             if ($rawMarks === '' || !is_numeric($rawMarks) || floatval($rawMarks) < 0) {
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => "Marks obtained '{$rawMarks}' must be a numeric value >= 0."
+                    'error' => "Marks obtained '{$rawMarks}' must be a numeric value >= 0.",
                 ];
                 continue;
             }
             $marksObtained = floatval($rawMarks);
 
-            // Validate Max Marks
             if ($rawMaxMarks === '' || !is_numeric($rawMaxMarks) || floatval($rawMaxMarks) < 1) {
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => "Maximum marks '{$rawMaxMarks}' must be a numeric value >= 1."
+                    'error' => "Maximum marks '{$rawMaxMarks}' must be a numeric value >= 1.",
                 ];
                 continue;
             }
@@ -542,18 +691,17 @@ class AcademicController extends Controller
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => "Marks obtained ({$marksObtained}) cannot exceed maximum marks ({$maxMarks})."
+                    'error' => "Marks obtained ({$marksObtained}) cannot exceed maximum marks ({$maxMarks}).",
                 ];
                 continue;
             }
 
-            // Validate & Normalize Weight
             $cleanedWeight = rtrim($rawWeight, '%');
             if ($cleanedWeight === '' || !is_numeric($cleanedWeight)) {
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => "Weight '{$rawWeight}' must be numeric (e.g. 0.10 or 10%)."
+                    'error' => "Weight '{$rawWeight}' must be numeric (e.g. 0.10 or 10%).",
                 ];
                 continue;
             }
@@ -567,7 +715,7 @@ class AcademicController extends Controller
                 $validationErrors[] = [
                     'row' => $rowNum,
                     'student_id' => $rawStudentId,
-                    'error' => "Weight ratio must resolve to a value between 0.01 and 1.00 (1% to 100%)."
+                    'error' => 'Weight ratio must resolve to a value between 0.01 and 1.00 (1% to 100%).',
                 ];
                 continue;
             }
@@ -587,20 +735,20 @@ class AcademicController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Bulk import aborted due to validation errors. No records were saved.',
-                'errors' => $validationErrors
+                'errors' => $validationErrors,
             ], 422);
         }
 
         if (count($rowsToInsert) === 0) {
             return response()->json([
                 'success' => false,
-                'message' => 'No valid data rows found in the CSV.'
+                'message' => 'No valid data rows found in the CSV.',
             ], 422);
         }
 
         $insertedCount = 0;
         try {
-            \Illuminate\Support\Facades\DB::transaction(function () use ($rowsToInsert, $request, &$insertedCount) {
+            DB::transaction(function () use ($rowsToInsert, $request, &$insertedCount) {
                 foreach ($rowsToInsert as $data) {
                     $grade = Grade::create([
                         'student_id' => $data['student_db_id'],
@@ -608,7 +756,7 @@ class AcademicController extends Controller
                         'assessment_name' => $data['assessment_name'],
                         'marks_obtained' => $data['marks_obtained'],
                         'max_marks' => $data['max_marks'],
-                        'weight' => $data['weight']
+                        'weight' => $data['weight'],
                     ]);
 
                     $insertedCount++;
@@ -622,26 +770,25 @@ class AcademicController extends Controller
                         'new_values' => $grade->toArray(),
                         'ip_address' => $request->ip(),
                     ]);
-                    // Invalidate grades cache per student
-                    \Illuminate\Support\Facades\Cache::forget("grades_student_{$grade->student_id}");
+
+                    Cache::forget("grades_student_{$grade->student_id}");
                 }
-                
-                // Invalidate total grades cache
-                \Illuminate\Support\Facades\Cache::forget('grades_all');
+
+                Cache::forget('grades_all');
             });
         } catch (\Exception $e) {
-            Log::error("Failed during bulk grade import database transaction: " . $e->getMessage());
+            Log::error('Failed during bulk grade import database transaction: ' . $e->getMessage());
+
             return response()->json([
                 'success' => false,
-                'message' => 'A database error occurred while saving grades: ' . $e->getMessage()
+                'message' => 'A database error occurred while saving grades.',
             ], 500);
         }
 
         return response()->json([
             'success' => true,
             'message' => "Successfully imported {$insertedCount} grade entries.",
-            'imported_count' => $insertedCount
+            'imported_count' => $insertedCount,
         ]);
     }
 }
-

@@ -236,7 +236,7 @@ class ImsTest extends TestCase
     {
         $this->actingAs($this->student->user);
 
-        \Illuminate\Support\Facades\Storage::fake('public');
+        \Illuminate\Support\Facades\Storage::fake('local');
 
         $file = \Illuminate\Http\UploadedFile::fake()->image('slip.jpg');
 

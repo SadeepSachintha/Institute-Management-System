@@ -36,7 +36,7 @@ class TelemetryMiddleware
             'service_name' => 'ims-core-app',
             'http' => [
                 'method' => $request->method(),
-                'url' => $request->fullUrl(),
+                'url' => $request->url(),
                 'status_code' => $response->getStatusCode(),
                 'ip' => $request->ip(),
                 'user_agent' => $request->header('User-Agent'),

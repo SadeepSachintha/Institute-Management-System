@@ -77,24 +77,6 @@ export const ToastProvider = ({ children }) => {
     return (
         <ToastContext.Provider value={{ addToast }}>
             {children}
-            
-            {/* Custom isolated keyframe animations for high aesthetic transitions */}
-            <style dangerouslySetInnerHTML={{ __html: `
-                @keyframes toast-slide-in {
-                    0% { transform: translateX(120%) scale(0.9); opacity: 0; }
-                    100% { transform: translateX(0) scale(1); opacity: 1; }
-                }
-                @keyframes toast-progress {
-                    0% { width: 100%; }
-                    100% { width: 0%; }
-                }
-                .toast-animate-in {
-                    animation: toast-slide-in 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-                }
-                .toast-progress-bar {
-                    animation: toast-progress linear forwards;
-                }
-            `}} />
 
             {/* Floating Toast Container */}
             <div className="fixed top-5 right-5 z-50 flex flex-col gap-3 max-w-sm w-full pointer-events-none">

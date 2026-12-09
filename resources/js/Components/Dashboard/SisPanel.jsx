@@ -185,7 +185,7 @@ export default function SisPanel({
                                     </div>
                                     <div className="flex items-center gap-3">
                                         <a
-                                            href={`/storage/${s.document_path}`}
+                                            href={`/api/students/${s.id}/document`}
                                             target="_blank"
                                             rel="noopener noreferrer"
                                             className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium transition border border-slate-700/50 flex items-center gap-1.5"

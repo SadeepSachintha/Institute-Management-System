@@ -2,9 +2,9 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
-use App\Models\Setting;
 use App\Models\AuditLog;
+use App\Models\Setting;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 
 class SystemSettingsController extends Controller
@@ -26,17 +26,22 @@ class SystemSettingsController extends Controller
     }
 
     /**
-     * Save settings batch.
+     * Save settings batch (Admin only).
      */
     public function saveSettings(Request $request)
     {
         $request->validate([
             'institution_name' => 'required|string|max:100',
-            'logo_url' => 'nullable|string|max:500',
-            'domain_url' => 'required|string|max:100',
-            'grade_threshold_a_plus' => 'required|numeric|min:0|max:100',
-            'grade_threshold_a' => 'required|numeric|min:0|max:100',
-            'grade_threshold_b' => 'required|numeric|min:0|max:100',
+            'logo_url' => 'nullable|url:http,https|max:500',
+            'domain_url' => [
+                'required',
+                'string',
+                'max:100',
+                'regex:/^(https?:\/\/)?[a-zA-Z0-9.-]+(:[0-9]{1,5})?(\/[a-zA-Z0-9._~\/-]*)?$/',
+            ],
+            'grade_threshold_a_plus' => 'required|numeric|min:0|max:100|gte:grade_threshold_a',
+            'grade_threshold_a' => 'required|numeric|min:0|max:100|gte:grade_threshold_b',
+            'grade_threshold_b' => 'required|numeric|min:0|max:100|gte:grade_threshold_c',
             'grade_threshold_c' => 'required|numeric|min:0|max:100',
         ]);
 
@@ -53,11 +58,11 @@ class SystemSettingsController extends Controller
         $newValues = $request->only([
             'institution_name', 'logo_url', 'domain_url',
             'grade_threshold_a_plus', 'grade_threshold_a',
-            'grade_threshold_b', 'grade_threshold_c'
+            'grade_threshold_b', 'grade_threshold_c',
         ]);
 
         foreach ($newValues as $key => $val) {
-            Setting::set($key, strval($val));
+            Setting::set($key, strval($val ?? ''));
         }
 
         try {
@@ -71,13 +76,13 @@ class SystemSettingsController extends Controller
                 'ip_address' => $request->ip(),
             ]);
         } catch (\Exception $e) {
-            Log::error("Failed to log settings update audit: " . $e->getMessage());
+            Log::error('Failed to log settings update audit: ' . $e->getMessage());
         }
 
         return response()->json([
             'success' => true,
             'message' => 'System settings and institutional branding updated successfully.',
-            'settings' => $newValues
+            'settings' => $newValues,
         ]);
     }
 }

@@ -35,12 +35,28 @@ return [
         ],
     ],
 
+    'stripe' => [
+        'secret' => env('STRIPE_SECRET'),
+        'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+        'currency' => env('STRIPE_CURRENCY', 'usd'),
+        'allow_sandbox_payments' => (bool) env('ALLOW_SANDBOX_PAYMENTS', false),
+    ],
+
     'keycloak' => [
         'client_id' => env('KEYCLOAK_CLIENT_ID'),
         'client_secret' => env('KEYCLOAK_CLIENT_SECRET'),
         'redirect' => env('KEYCLOAK_REDIRECT_URI'),
         'base_url' => env('KEYCLOAK_BASE_URL'),
         'realms' => env('KEYCLOAK_REALM'),
+        'allowed_redirect_uris' => array_values(array_filter(array_map('trim', explode(',', (string) env('KEYCLOAK_ALLOWED_REDIRECT_URIS', ''))))),
+        'allowed_post_login_redirects' => array_values(array_filter(array_map('trim', explode(',', (string) env('KEYCLOAK_ALLOWED_POST_LOGIN_REDIRECTS', '/dashboard,/profile'))))),
+        'jwks_cache_ttl' => (int) env('KEYCLOAK_JWKS_CACHE_TTL', 3600),
+        'allow_mock' => (bool) env('KEYCLOAK_ALLOW_MOCK', false),
+    ],
+
+    'analytics' => [
+        'base_url' => env('ANALYTICS_BASE_URL', 'http://127.0.0.1:8080'),
+        'api_key' => env('ANALYTICS_API_KEY'),
     ],
 
 ];

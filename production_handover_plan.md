@@ -66,10 +66,21 @@ KEYCLOAK_CLIENT_SECRET=YOUR_KEYCLOAK_CLIENT_SECRET_KEY
 KEYCLOAK_REDIRECT_URI=https://ims.yourinstitution.edu/auth/sso/callback
 KEYCLOAK_BASE_URL=https://keycloak.yourinstitution.edu
 KEYCLOAK_REALM=ims-realm
+KEYCLOAK_ALLOWED_REDIRECT_URIS=https://ims.yourinstitution.edu/auth/sso/callback
+KEYCLOAK_ALLOWED_POST_LOGIN_REDIRECTS=/dashboard,/profile
+KEYCLOAK_JWKS_CACHE_TTL=3600
+KEYCLOAK_ALLOW_MOCK=false
 
 # Stripe Checkout Payment settings
 STRIPE_SECRET=sk_live_YOUR_STRIPE_SECRET_KEY
 STRIPE_WEBHOOK_SECRET=whsec_YOUR_STRIPE_WEBHOOK_SECRET_SIGNATURE
+STRIPE_CURRENCY=usd
+ALLOW_SANDBOX_PAYMENTS=false
+
+# Internal Analytics Microservice settings
+ANALYTICS_BASE_URL=http://analytics:8080
+ANALYTICS_API_KEY=YOUR_STRONG_RANDOM_INTERNAL_API_KEY
+ALLOWED_ORIGINS=https://ims.yourinstitution.edu
 ```
 
 ---
@@ -118,14 +129,17 @@ npm run build
 
 ## 🛠️ 4. Subsystem Integrations Setup
 
-### 🔐 4.1: Keycloak SSO & Spatie Role-Based Access Control
+### 🔐 4.1: Keycloak OIDC SSO & Role-Based Access Control
 1. **Keycloak Client Creation:**
-   * Create a new OpenID Connect client named `ims-portal-client` in the realm.
-   * Set **Valid Redirect URIs** to `https://ims.yourinstitution.edu/auth/sso/callback`.
-   * Set **Access Type** to *confidential* and copy the generated Client Secret to the Laravel `.env`.
-2. **Spatie RBAC Setup:**
-   * Run migration tables inside the database container.
-   * Seed roles using `RolesAndPermissionsSeeder` to create `admin`, `faculty`, `student`, and `parent` permissions levels.
+   * Create a new OpenID Connect client named `ims-portal-client` in the realm with `openid`, `profile`, and `email` scopes enabled.
+   * Set **Valid Redirect URIs** to `https://ims.yourinstitution.edu/auth/sso/callback` and add the exact same URI to `KEYCLOAK_ALLOWED_REDIRECT_URIS`.
+   * Set **Access Type** to *confidential* and copy the generated Client Secret to `KEYCLOAK_CLIENT_SECRET`.
+   * Ensure Keycloak enforces email verification (`email_verified: true`), as IMS rejects unverified OIDC emails to prevent account takeover.
+   * Keep `KEYCLOAK_ALLOW_MOCK=false` in production (the `/auth/sso/mock` endpoint returns `403` outside `local`/`testing`).
+   * IMS validates OIDC `state` and `nonce` as single-use session values and verifies `id_token` JWT signatures against Keycloak's JWKS endpoint (`/protocol/openid-connect/certs`), enforcing asymmetric algorithms (`RS*`/`ES*`/`PS256`), `iss`, `aud`/`azp`, `exp`, and `nonce`.
+2. **RBAC & Ownership Enforcement:**
+   * All `/api/*` routes are enforced via `EnsureUserHasRole` (`role` middleware) plus per-record ownership checks in controllers (`admin`, `faculty`, `student`, `parent`).
+   * Run database migrations (including `stripe_webhook_events` and Spatie permission tables) before serving traffic.
 
 ### ⚡ 4.2: Asynchronous Queue Workers & Supervisor
 In containerized environments, the `queue` service runs `php artisan queue:work --tries=3` inside a loop. If using bare-metal setups, deploy a Supervisor config `/etc/supervisor/conf.d/ims-queue.conf`:
@@ -145,17 +159,17 @@ stopwaitsecs=3600
 ```
 
 ### 💳 4.3: Stripe Checkout Webhooks
-1. Configure Stripe API keys (`STRIPE_SECRET`) in the environment.
+1. Configure `STRIPE_SECRET`, `STRIPE_WEBHOOK_SECRET`, and `STRIPE_CURRENCY` in the environment, and ensure `ALLOW_SANDBOX_PAYMENTS=false`.
 2. Register the endpoint URL `https://ims.yourinstitution.edu/stripe/webhook` in the Stripe Developers Dashboard.
-3. Select event type `checkout.session.completed` for notifications.
-4. Copy the webhook signing secret `whsec_...` to the environment configurations to verify incoming signatures.
+3. Subscribe to `checkout.session.completed` and `payment_intent.succeeded` events.
+4. Copy the webhook signing secret (`whsec_...`) to `STRIPE_WEBHOOK_SECRET`. Unsigned or tampered webhook requests are rejected with HTTP `400` (fail-closed), and processed `event_id` / `payment_intent_id` records are persisted in `stripe_webhook_events` to guarantee idempotency against replays.
 
 ---
 
 ## 📈 5. Monitoring & Observability
 
 ### OpenTelemetry JSON Tracing
-The application monitors request durations, queries count, and memory footprint using the structured logging middleware.
+The application monitors request durations, queries count, and memory footprint using the structured logging middleware (logging `$request->url()` without query strings so OAuth codes/tokens are never written to logs).
 
 * **Log Location:** `storage/logs/telemetry.log`
 * **Audit Format:**
@@ -192,11 +206,12 @@ BACKUP_DIR="/var/backups/ims"
 DATE=$(date +%Y-%m-%d_%H%M%S)
 mkdir -p $BACKUP_DIR
 
-# Backup SQL Database
-docker compose exec db mysqldump -u root ims_db > "$BACKUP_DIR/db_$DATE.sql"
+# Backup SQL Database (using DB_PASSWORD from environment)
+docker compose exec -T db mysqldump -u root -p"$DB_PASSWORD" ims_db > "$BACKUP_DIR/db_$DATE.sql"
 
-# Backup Uploaded documents and slips
-tar -czf "$BACKUP_DIR/storage_$DATE.tar.gz" -C /var/www/ims/storage/app/public/ .
+# Backup Private Student Documents & Bank Slips (plus public assets)
+tar -czf "$BACKUP_DIR/storage_private_$DATE.tar.gz" -C /var/www/ims/storage/app/private/ .
+tar -czf "$BACKUP_DIR/storage_public_$DATE.tar.gz" -C /var/www/ims/storage/app/public/ .
 
 # Retain only last 14 days of logs and backups
 find $BACKUP_DIR -type f -mtime +14 -delete

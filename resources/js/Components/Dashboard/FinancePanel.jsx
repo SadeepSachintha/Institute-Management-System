@@ -261,7 +261,7 @@ export default function FinancePanel({ finance, loadTabData }) {
                             <div className="bg-slate-950 rounded-xl border border-slate-850 p-2 overflow-hidden flex justify-center items-center h-64">
                                 {selectedInvoice.slip_path && selectedInvoice.slip_path.toLowerCase().endsWith('.pdf') ? (
                                     <a
-                                        href={selectedInvoice.slip_path}
+                                        href={`/api/finance/invoices/${selectedInvoice.id}/slip`}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="text-xs text-indigo-400 hover:underline font-mono"
@@ -270,7 +270,7 @@ export default function FinancePanel({ finance, loadTabData }) {
                                     </a>
                                 ) : (
                                     <img
-                                        src={selectedInvoice.slip_path}
+                                        src={`/api/finance/invoices/${selectedInvoice.id}/slip`}
                                         alt="Deposit Slip Receipt"
                                         className="max-h-full max-w-full object-contain rounded"
                                     />

@@ -1,5 +1,7 @@
+import hmac
+import logging
 import os
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 import pandas as pd
@@ -17,14 +19,29 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Enable CORS for communication between Laravel and FastAPI
+logger = logging.getLogger("ims.analytics")
+
+# Enable CORS for communication between Laravel and FastAPI using explicit allowlist
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Internal-API-Key"],
 )
+
+
+def verify_internal_api_key(x_internal_api_key: str | None = Header(default=None)):
+    expected_key = os.getenv("ANALYTICS_API_KEY")
+    if expected_key:
+        if not x_internal_api_key or not hmac.compare_digest(x_internal_api_key, expected_key):
+            raise HTTPException(status_code=401, detail="Unauthorized internal API access")
 
 # DB config from env with default fallbacks
 DB_CONNECTION = os.getenv("DB_CONNECTION", "mysql")
@@ -82,7 +99,7 @@ def health_check():
         "database": db_status
     }
 
-@app.get("/predict-risk/{student_id}")
+@app.get("/predict-risk/{student_id}", dependencies=[Depends(verify_internal_api_key)])
 def predict_student_risk(student_id: int):
     if not engine:
         raise HTTPException(status_code=500, detail="Database connection pool unavailable")
@@ -148,9 +165,11 @@ def predict_student_risk(student_id: int):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Inference computation error: {str(e)}")
+        logger.exception("Inference computation error")
+        raise HTTPException(status_code=500, detail="Inference computation failed")
 
-@app.get("/forecast-enrollment")
+
+@app.get("/forecast-enrollment", dependencies=[Depends(verify_internal_api_key)])
 def forecast_enrollment():
     if not engine:
         raise HTTPException(status_code=500, detail="Database connection pool unavailable")
@@ -256,9 +275,11 @@ def forecast_enrollment():
         }
         
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Forecasting error: {str(e)}")
+        logger.exception("Forecasting error")
+        raise HTTPException(status_code=500, detail="Forecasting computation failed")
 
-@app.post("/train")
+
+@app.post("/train", dependencies=[Depends(verify_internal_api_key)])
 def train_model():
     try:
         samples_trained = train_and_save_model()
@@ -268,4 +289,5 @@ def train_model():
             "samples_trained": samples_trained
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Model retraining failed: {str(e)}")
+        logger.exception("Model retraining failed")
+        raise HTTPException(status_code=500, detail="Model retraining failed")

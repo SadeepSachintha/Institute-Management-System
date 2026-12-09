@@ -22,3 +22,10 @@ Instead, please report it using one of the following methods:
 * We will triage the issue and determine the severity and impact.
 * If the vulnerability is accepted, we will work to patch it and release a security update as quickly as possible.
 * You will be kept informed of the progress and credited in the release notes once the issue is resolved and safely disclosed.
+
+## Implemented Security Controls
+
+* **Stripe Payment & Webhook Integrity:** Fail-closed signature verification via `Stripe\Webhook::constructEvent` with `STRIPE_WEBHOOK_SECRET`, transactional idempotency via `stripe_webhook_events` (`event_id` and `payment_intent_id`), server-side remaining fee balance calculation, and production-disabled sandbox payments (`ALLOW_SANDBOX_PAYMENTS=false`).
+* **Keycloak OIDC Hardening:** Single-use OAuth2 `state` and OIDC `nonce` enforcement, server-side JWT ID token verification via Keycloak JWKS (`RS*`/`ES*`/`PS256`, `iss`, `aud`/`azp`, `exp`, `nonce`, `sub`), verified-email enforcement (`email_verified`), session regeneration, explicit `redirect_uri` allowlisting, and disabled mock SSO outside local/testing environments.
+* **RBAC & Record Ownership Isolation:** Route-level role middleware (`EnsureUserHasRole`) combined with per-record ownership enforcement across grades, report cards, attendance, student profiles, invoices, receipts, documents, and bank slips.
+* **Private File Storage & HTTP Hardening:** Student verification documents and bank deposit slips are stored on private `local` storage and served through authenticated endpoints with `X-Content-Type-Options: nosniff`. Global security headers (`X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`), CSV formula-injection neutralization, query-string-free telemetry logging, and `X-Internal-API-Key` authentication for the FastAPI analytics microservice are enforced.

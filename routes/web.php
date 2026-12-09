@@ -1,14 +1,14 @@
 <?php
 
-use App\Http\Controllers\ProfileController;
-use App\Http\Controllers\AdmissionController;
 use App\Http\Controllers\AcademicController;
-use App\Http\Controllers\FinanceController;
-use App\Http\Controllers\FacultyController;
+use App\Http\Controllers\AdmissionController;
 use App\Http\Controllers\AnalyticsController;
 use App\Http\Controllers\AuditController;
-use App\Http\Controllers\SystemSettingsController;
 use App\Http\Controllers\Auth\SSOController;
+use App\Http\Controllers\FacultyController;
+use App\Http\Controllers\FinanceController;
+use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\SystemSettingsController;
 use App\Http\Controllers\WebhookController;
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\Route;
@@ -31,7 +31,7 @@ Route::get('/dashboard', function () {
         $profileExists = \App\Models\Student::where('user_id', $user->id)->exists();
         if (!$profileExists) {
             $year = date('Y');
-            $random = rand(1000, 9999);
+            $random = random_int(1000, 9999);
             $studentId = "TEMP-{$year}-{$random}";
 
             \App\Models\Student::create([
@@ -53,57 +53,65 @@ Route::middleware('auth')->group(function () {
     Route::delete('/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
 });
 
-// Core API endpoints protected by authentication
+// Core API endpoints protected by authentication and strict RBAC
 Route::middleware('auth')->group(function () {
-    // 1. SIS / Admissions
-    Route::get('/api/students', [AdmissionController::class, 'index']);
-    Route::post('/api/students', [AdmissionController::class, 'store']);
-    Route::post('/api/students/{id}/document', [AdmissionController::class, 'uploadDocument']);
-    Route::post('/api/students/{id}/verify-document', [AdmissionController::class, 'verifyDocument']);
+    // Admin-only endpoints
+    Route::middleware('role:admin')->group(function () {
+        Route::post('/api/students', [AdmissionController::class, 'store']);
+        Route::post('/api/students/{id}/verify-document', [AdmissionController::class, 'verifyDocument']);
+        Route::post('/api/timetable', [AcademicController::class, 'storeTimetable']);
+        Route::post('/api/finance/invoices/{id}/verify-slip', [FinanceController::class, 'verifySlip']);
+        Route::post('/api/finance/bill-batch', [FinanceController::class, 'generateBatchBilling']);
+        Route::post('/api/faculty/leave/{id}/status', [FacultyController::class, 'updateLeaveStatus']);
+        Route::get('/api/analytics/enrollment-forecast', [AnalyticsController::class, 'getEnrollmentForecast']);
+        Route::post('/api/analytics/train', [AnalyticsController::class, 'retrainModel']);
+        Route::get('/api/audit-logs', [AuditController::class, 'index']);
+        Route::get('/api/audit-logs/export', [AuditController::class, 'exportCsv']);
+        Route::get('/api/settings', [SystemSettingsController::class, 'getSettings']);
+        Route::post('/api/settings', [SystemSettingsController::class, 'saveSettings']);
+    });
 
-    // 2. Academics & Course Scheduling
-    Route::get('/api/academic-structure', [AcademicController::class, 'getAcademicStructure']);
-    Route::get('/api/timetable', [AcademicController::class, 'getTimetable']);
-    Route::post('/api/timetable', [AcademicController::class, 'storeTimetable']);
-    Route::get('/api/attendance', [AcademicController::class, 'getAttendance']);
-    Route::post('/api/attendance', [AcademicController::class, 'submitAttendance']);
-    Route::get('/api/grades/{studentId?}', [AcademicController::class, 'getGrades']);
-    Route::post('/api/grades', [AcademicController::class, 'storeGrade']);
-    Route::post('/api/grades/bulk-import', [AcademicController::class, 'bulkImportGrades']);
-    Route::get('/api/students/{id}/report-card', [AcademicController::class, 'downloadReportCard']);
+    // Admin & Faculty endpoints
+    Route::middleware('role:admin,faculty')->group(function () {
+        Route::post('/api/attendance', [AcademicController::class, 'submitAttendance']);
+        Route::post('/api/grades', [AcademicController::class, 'storeGrade']);
+        Route::post('/api/grades/bulk-import', [AcademicController::class, 'bulkImportGrades']);
+        Route::get('/api/faculty', [FacultyController::class, 'index']);
+        Route::post('/api/faculty/leave', [FacultyController::class, 'storeLeave']);
+        Route::get('/api/analytics/student-risk/{studentId}', [AnalyticsController::class, 'getStudentRisk'])
+            ->whereNumber('studentId');
+    });
 
-    // 3. Finance & Invoicing
-    Route::get('/api/finance', [FinanceController::class, 'getFinancialDashboard']);
-    Route::post('/api/finance/pay', [FinanceController::class, 'processSandboxPayment']);
-    Route::post('/api/finance/stripe-checkout', [FinanceController::class, 'createStripeSession']);
-    Route::post('/api/finance/invoices/{id}/upload-slip', [FinanceController::class, 'uploadSlip']);
-    Route::post('/api/finance/invoices/{id}/verify-slip', [FinanceController::class, 'verifySlip']);
-    Route::post('/api/finance/bill-batch', [FinanceController::class, 'generateBatchBilling']);
-    Route::get('/api/finance/invoices/{id}/pdf', [FinanceController::class, 'downloadInvoicePdf']);
-    Route::get('/api/finance/payments/{id}/pdf', [FinanceController::class, 'downloadReceiptPdf']);
+    // Admin, Student & Parent financial endpoints (with per-record ownership checks)
+    Route::middleware('role:admin,student,parent')->group(function () {
+        Route::get('/api/finance', [FinanceController::class, 'getFinancialDashboard']);
+        Route::post('/api/finance/pay', [FinanceController::class, 'processSandboxPayment']);
+        Route::post('/api/finance/stripe-checkout', [FinanceController::class, 'createStripeSession']);
+        Route::post('/api/finance/invoices/{id}/upload-slip', [FinanceController::class, 'uploadSlip']);
+        Route::get('/api/finance/invoices/{id}/slip', [FinanceController::class, 'downloadSlip']);
+        Route::get('/api/finance/invoices/{id}/pdf', [FinanceController::class, 'downloadInvoicePdf']);
+        Route::get('/api/finance/payments/{id}/pdf', [FinanceController::class, 'downloadReceiptPdf']);
+    });
 
-    // 4. Faculty & leaves
-    Route::get('/api/faculty', [FacultyController::class, 'index']);
-    Route::post('/api/faculty/leave', [FacultyController::class, 'storeLeave']);
-    Route::post('/api/faculty/leave/{id}/status', [FacultyController::class, 'updateLeaveStatus']);
+    // Admin & Student document endpoints (with per-record ownership checks)
+    Route::middleware('role:admin,student')->group(function () {
+        Route::post('/api/students/{id}/document', [AdmissionController::class, 'uploadDocument']);
+        Route::get('/api/students/{id}/document', [AdmissionController::class, 'downloadDocument']);
+    });
 
-    // 5. Predictive Analytics & AI
-    Route::get('/api/analytics/student-risk/{studentId}', [AnalyticsController::class, 'getStudentRisk']);
-    Route::get('/api/analytics/enrollment-forecast', [AnalyticsController::class, 'getEnrollmentForecast']);
-    Route::post('/api/analytics/train', [AnalyticsController::class, 'retrainModel']);
-
-    // 6. System Audit Logs
-    Route::get('/api/audit-logs', [AuditController::class, 'index']);
-    Route::get('/api/audit-logs/export', [AuditController::class, 'exportCsv']);
-
-    // 7. System Settings & Branding
-    Route::get('/api/settings', [SystemSettingsController::class, 'getSettings']);
-    Route::post('/api/settings', [SystemSettingsController::class, 'saveSettings']);
+    // Authenticated read endpoints with role- and ownership-based data scoping
+    Route::middleware('role:admin,faculty,student,parent')->group(function () {
+        Route::get('/api/students', [AdmissionController::class, 'index']);
+        Route::get('/api/academic-structure', [AcademicController::class, 'getAcademicStructure']);
+        Route::get('/api/timetable', [AcademicController::class, 'getTimetable']);
+        Route::get('/api/attendance', [AcademicController::class, 'getAttendance']);
+        Route::get('/api/grades/{studentId?}', [AcademicController::class, 'getGrades']);
+        Route::get('/api/students/{id}/report-card', [AcademicController::class, 'downloadReportCard']);
+    });
 });
 
-// Stripe Webhook Endpoint
+// Stripe Webhook Endpoint (signature-verified)
 Route::post('/stripe/webhook', [WebhookController::class, 'handleStripe'])->name('stripe.webhook');
-Route::get('/api/finance/pay/mock-stripe-callback', [FinanceController::class, 'mockStripeCallback']);
 
 // SSO Routes
 Route::get('/auth/sso/redirect', [SSOController::class, 'redirectToProvider'])->name('auth.sso.redirect');

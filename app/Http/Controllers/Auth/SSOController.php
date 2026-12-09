@@ -3,40 +3,101 @@
 namespace App\Http\Controllers\Auth;
 
 use App\Http\Controllers\Controller;
+use App\Models\Student;
 use App\Models\User;
-use Laravel\Socialite\Facades\Socialite;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Laravel\Socialite\Facades\Socialite;
 
 class SSOController extends Controller
 {
-    public function redirectToProvider()
+    private const POST_LOGIN_REDIRECT_KEY = 'sso_post_login_redirect';
+
+    public function redirectToProvider(Request $request)
     {
-        if (empty(config('services.keycloak.base_url'))) {
-            // Mock Mode: Redirect to our internal mock keycloak endpoint
-            return redirect()->route('auth.sso.mock');
+        if ($request->filled('redirect_uri')) {
+            $requestedRedirect = (string) $request->query('redirect_uri');
+            if (!$this->isAllowedPostLoginRedirect($requestedRedirect)) {
+                abort(400, 'Invalid redirect_uri target.');
+            }
+            $request->session()->put(self::POST_LOGIN_REDIRECT_KEY, $requestedRedirect);
         }
+
+        if (empty(config('services.keycloak.base_url'))) {
+            if (app()->environment(['local', 'testing']) && config('services.keycloak.allow_mock')) {
+                return redirect()->route('auth.sso.mock');
+            }
+
+            return redirect()->route('login')->withErrors([
+                'sso' => 'SSO provider is not configured.',
+            ]);
+        }
+
+        $this->validateProviderCallbackUri();
 
         return Socialite::driver('keycloak')->redirect();
     }
 
-    public function handleProviderCallback()
+    public function handleProviderCallback(Request $request)
     {
-        try {
-            $socialUser = Socialite::driver('keycloak')->user();
-        } catch (\Exception $e) {
-            return redirect()->route('login')->withErrors(['sso' => 'SSO authentication failed: ' . $e->getMessage()]);
+        if ($request->filled('error')) {
+            Log::warning('Keycloak SSO returned an error response.', [
+                'error' => (string) $request->query('error'),
+            ]);
+
+            return redirect()->route('login')->withErrors([
+                'sso' => 'SSO authentication failed. Please try again.',
+            ]);
         }
 
-        return $this->loginOrRegisterSocialUser($socialUser->getName() ?? $socialUser->getNickname(), $socialUser->getEmail());
+        if (!$request->filled('state') || !$request->filled('code')) {
+            return redirect()->route('login')->withErrors([
+                'sso' => 'Invalid SSO callback parameters.',
+            ]);
+        }
+
+        try {
+            $socialUser = Socialite::driver('keycloak')->user();
+        } catch (\Throwable $e) {
+            Log::warning('Keycloak SSO authentication failed: ' . $e->getMessage());
+
+            return redirect()->route('login')->withErrors([
+                'sso' => 'SSO authentication failed. Please try again.',
+            ]);
+        }
+
+        $raw = method_exists($socialUser, 'getRaw') ? (array) $socialUser->getRaw() : [];
+        $email = $socialUser->getEmail();
+        $emailVerified = (bool) ($raw['email_verified'] ?? false);
+
+        if (empty($email) || !$emailVerified) {
+            Log::warning('Keycloak SSO rejected unverified or missing email.', [
+                'sub' => $socialUser->getId(),
+            ]);
+
+            return redirect()->route('login')->withErrors([
+                'sso' => 'A verified email address is required for SSO sign-in.',
+            ]);
+        }
+
+        return $this->loginOrRegisterSocialUser(
+            $request,
+            $socialUser->getName() ?? $socialUser->getNickname(),
+            $email
+        );
     }
 
-    public function handleMockLogin()
+    public function handleMockLogin(Request $request)
     {
-        // Simulate a successful callback from OAuth with mock data
-        return $this->loginOrRegisterSocialUser('OAuth Student', 'oauth_student@ims.com');
+        if (!app()->environment(['local', 'testing']) || !config('services.keycloak.allow_mock')) {
+            abort(403, 'Mock SSO is disabled.');
+        }
+
+        return $this->loginOrRegisterSocialUser($request, 'OAuth Student', 'oauth_student@ims.com');
     }
 
-    protected function loginOrRegisterSocialUser($name, $email)
+    protected function loginOrRegisterSocialUser(Request $request, ?string $name, string $email)
     {
         $user = User::where('email', $email)->first();
 
@@ -44,20 +105,19 @@ class SSOController extends Controller
             $user = User::create([
                 'name' => $name ?? 'SSO User',
                 'email' => $email,
-                'password' => bcrypt(Str::random(16)),
+                'password' => bcrypt(Str::random(32)),
                 'role' => 'student',
             ]);
         }
 
-        // Ensure student profile exists for student role
         if ($user->role === 'student') {
-            $profileExists = \App\Models\Student::where('user_id', $user->id)->exists();
+            $profileExists = Student::where('user_id', $user->id)->exists();
             if (!$profileExists) {
                 $year = date('Y');
-                $random = rand(1000, 9999);
+                $random = random_int(1000, 9999);
                 $studentId = "TEMP-{$year}-{$random}";
 
-                \App\Models\Student::create([
+                Student::create([
                     'user_id' => $user->id,
                     'student_id' => $studentId,
                     'status' => 'applicant',
@@ -67,7 +127,6 @@ class SSOController extends Controller
             }
         }
 
-        // Ensure Spatie role is assigned if roles are seeded
         try {
             if (class_exists(\Spatie\Permission\Models\Role::class)) {
                 $roleExists = \Spatie\Permission\Models\Role::where('name', $user->role)->exists();
@@ -79,8 +138,112 @@ class SSOController extends Controller
             // Role table might not be seeded yet
         }
 
-        auth()->login($user, true);
+        auth()->login($user, false);
+        $request->session()->regenerate();
 
-        return redirect()->intended(route('dashboard'));
+        $candidateRedirect = $request->session()->pull(self::POST_LOGIN_REDIRECT_KEY)
+            ?? $request->session()->pull('url.intended');
+
+        return redirect()->to($this->resolveSafeRedirectUri($candidateRedirect));
+    }
+
+    /**
+     * Verify configured OAuth2 callback URI matches explicit allowlist when configured.
+     */
+    protected function validateProviderCallbackUri(): void
+    {
+        $allowed = (array) config('services.keycloak.allowed_redirect_uris', []);
+        $configured = (string) config('services.keycloak.redirect');
+
+        if (!empty($allowed) && !in_array($configured, $allowed, true)) {
+            Log::error('Configured KEYCLOAK_REDIRECT_URI is not in KEYCLOAK_ALLOWED_REDIRECT_URIS.');
+            abort(500, 'SSO redirect configuration error.');
+        }
+    }
+
+    /**
+     * Check whether a post-login redirect target matches the explicit allowlist.
+     */
+    protected function isAllowedPostLoginRedirect(?string $target): bool
+    {
+        if (!is_string($target)) {
+            return false;
+        }
+
+        $target = trim($target);
+        if ($target === '' || preg_match('/[\x00-\x1F\x7F\\\\]/', $target)) {
+            return false;
+        }
+
+        if (str_starts_with($target, '//')) {
+            return false;
+        }
+
+        $allowlist = (array) config('services.keycloak.allowed_post_login_redirects', ['/dashboard', '/profile']);
+        if (empty($allowlist)) {
+            $allowlist = ['/dashboard', '/profile'];
+        }
+
+        if (str_starts_with($target, '/')) {
+            $parsed = parse_url($target);
+            if ($parsed === false || isset($parsed['scheme']) || isset($parsed['host'])) {
+                return false;
+            }
+
+            $path = $parsed['path'] ?? '/';
+            foreach ($allowlist as $allowed) {
+                if (str_starts_with($allowed, '/') && $path === $allowed) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        $parsed = parse_url($target);
+        if ($parsed === false || !isset($parsed['scheme'], $parsed['host'])) {
+            return false;
+        }
+
+        if (!in_array(strtolower($parsed['scheme']), ['http', 'https'], true)) {
+            return false;
+        }
+
+        $origin = strtolower($parsed['scheme']) . '://' . strtolower($parsed['host'])
+            . (isset($parsed['port']) ? ':' . $parsed['port'] : '');
+        $path = $parsed['path'] ?? '/';
+
+        foreach ($allowlist as $allowed) {
+            if ($allowed === $target || ($origin . $path) === rtrim($allowed, '/')) {
+                return true;
+            }
+        }
+
+        $appParsed = parse_url((string) config('app.url'));
+        if ($appParsed && isset($appParsed['scheme'], $appParsed['host'])) {
+            $appOrigin = strtolower($appParsed['scheme']) . '://' . strtolower($appParsed['host'])
+                . (isset($appParsed['port']) ? ':' . $appParsed['port'] : '');
+            if ($origin === $appOrigin) {
+                foreach ($allowlist as $allowed) {
+                    if (str_starts_with($allowed, '/') && $path === $allowed) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Resolve a safe allowlisted post-login redirect URI, falling back to /dashboard.
+     */
+    protected function resolveSafeRedirectUri(?string $target): string
+    {
+        if ($this->isAllowedPostLoginRedirect($target)) {
+            return (string) $target;
+        }
+
+        return route('dashboard', absolute: false);
     }
 }
